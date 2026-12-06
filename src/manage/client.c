@@ -4431,9 +4431,6 @@ void client_update_visibility(Client *c) {
 
 	if (c->scene->node.enabled != show)
 		wlr_scene_node_set_enabled(&c->scene->node, show);
-	if (!show && !c->animation.running && !client_is_unmanaged(c) &&
-		(c->scene->node.x != c->geom.x || c->scene->node.y != c->geom.y))
-		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
 
 	bool surface_show =
 		!c->is_surface_hidden && !c->ov_card_tree && !c->overview_scene_surface;

@@ -1072,87 +1072,13 @@ static bool client_clip_source_boxes_valid(Client *c,
 	return validation.valid;
 }
 
-static bool scene_tree_re_enables_buffer(struct wlr_scene_tree *tree,
-										 int32_t ox, int32_t oy,
-										 const struct wlr_box *clip) {
-	struct wlr_scene_node *node;
-	wl_list_for_each(node, &tree->children, link) {
-		if (!node->enabled) {
-			if (node->type != WLR_SCENE_NODE_BUFFER)
-				continue;
-			struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(
-				wlr_scene_buffer_from_node(node));
-			if (!ss || !ss->surface || ss->surface->current.width <= 0 ||
-				ss->surface->current.height <= 0 ||
-				wlr_xdg_popup_try_from_wlr_surface(ss->surface))
-				continue;
-			struct wlr_box box = {
-				.x = ox,
-				.y = oy,
-				.width = ss->surface->current.width,
-				.height = ss->surface->current.height,
-			};
-			struct wlr_box inter;
-			if (!clip || wlr_box_empty(clip) ||
-				wlr_box_intersection(&inter, &box, clip))
-				return true;
-		} else if (node->type == WLR_SCENE_NODE_TREE) {
-			if (scene_tree_re_enables_buffer(wlr_scene_tree_from_node(node),
-											 ox + node->x, oy + node->y, clip))
-				return true;
-		}
-	}
-	return false;
-}
-
-static bool client_clip_re_enables_buffer(Client *c,
-										  const struct wlr_box *clip) {
-	struct wlr_scene_node *node;
-	wl_list_for_each(node, &c->scene_surface->children, link) {
-		if (node->enabled && node->type == WLR_SCENE_NODE_TREE &&
-			scene_tree_re_enables_buffer(wlr_scene_tree_from_node(node), 0, 0,
-										 clip))
-			return true;
-	}
-	return false;
-}
-
 static void client_set_surface_clip(Client *c, const struct wlr_box *clip) {
 	if (!client_clip_source_boxes_valid(c, clip))
 		return;
 	if (clip && !wlr_box_empty(clip) && wlr_box_equal(&c->surface_clip, clip))
 		return;
 
-	bool need_shrink =
-		clip && !wlr_box_empty(clip) && !wlr_box_empty(&c->surface_clip) &&
-		((clip->x > c->surface_clip.x && clip->width < c->surface_clip.width) ||
-		 (clip->y > c->surface_clip.y &&
-		  clip->height < c->surface_clip.height));
-	struct wlr_box shrink = {
-		.x = c->surface_clip.x,
-		.y = c->surface_clip.y,
-		.width = clip ? MANGO_MIN(c->surface_clip.width, clip->width) : 0,
-		.height = clip ? MANGO_MIN(c->surface_clip.height, clip->height) : 0,
-	};
-	struct wlr_box overlap;
-	bool can_shrink = need_shrink &&
-					  wlr_box_intersection(&overlap, &shrink, clip) &&
-					  client_clip_source_boxes_valid(c, &shrink);
-	bool hide = c->scene->node.enabled && c->scene_surface->node.enabled &&
-				((need_shrink && !can_shrink) ||
-				 client_clip_re_enables_buffer(c, clip));
-
-	if (hide) {
-		wlr_scene_node_set_enabled(&c->scene_surface->node, false);
-		wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, clip);
-		wlr_scene_node_set_enabled(&c->scene_surface->node, true);
-	} else {
-		/* wlroots moves buffer nodes before resizing them inside set_clip(). */
-		if (can_shrink)
-			wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node,
-											   &shrink);
-		wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, clip);
-	}
+	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, clip);
 	c->surface_clip = clip ? *clip : (struct wlr_box){0};
 }
 
@@ -1366,14 +1292,12 @@ void client_set_clip(Client *c, float factor) {
 			(float)clip_box.height / (float)actual_surface_height;
 		/*
 		 * Clipping applies to both the animated and committed sizes, so compare
-		 * the integer dimensions directly. Keep tag slides on the subsurface
-		 * tree clip path so mid-slide resizes and independent subsurface
-		 * commits never drop or stretch past the monitor clip.
+		 * the integer dimensions directly. This keeps slide and fade animations
+		 * out of the buffer scaling path without a resolution-dependent epsilon.
 		 */
-		buffer_data.should_scale = !c->animation.tagining &&
-								   !c->animation.tagouting &&
-								   (clip_box.width > actual_surface_width ||
-									clip_box.height > actual_surface_height);
+		buffer_data.should_scale =
+			clip_box.width > actual_surface_width ||
+			clip_box.height > actual_surface_height;
 	}
 
 	if (buffer_data.should_scale && !client_is_x11(c))
@@ -1442,6 +1366,7 @@ void fadeout_client_animation_next_tick(Client *c) {
 		free(c);
 	}
 }
+
 static void client_set_animated_geometry(Client *c, struct wlr_box box,
 										 float factor) {
 	if (!client_is_x11(c) && !client_is_ignore_output_clip(c) && c->mon &&
@@ -1450,6 +1375,7 @@ static void client_set_animated_geometry(Client *c, struct wlr_box box,
 		(box.x != c->scene->node.x || box.y != c->scene->node.y)) {
 		int32_t sx = c->scene_surface->node.x, sy = c->scene_surface->node.y;
 		int32_t new_sx = c->isfullscreen ? 0 : (int32_t)c->bw;
+		int32_t new_sy = new_sx;
 		int32_t old_x = 0, old_y = 0;
 		wlr_scene_node_coords(&c->scene->node, &old_x, &old_y);
 		struct wlr_box geom = {0}, safe_mon, bridge;
@@ -1463,7 +1389,12 @@ static void client_set_animated_geometry(Client *c, struct wlr_box box,
 		struct wlr_box new_mon = old_mon;
 		new_mon.x -= box.x - c->scene->node.x;
 		new_mon.y -= box.y - c->scene->node.y;
-		if (sx == new_sx && sy == new_sx && !wlr_box_empty(&c->surface_clip) &&
+		/*
+		 * Apply an early conservative clip so content that would spill onto a
+		 * neighboring output is hidden before the node moves. The final clip is
+		 * applied afterward, relaxing it to the correct visible region.
+		 */
+		if (sx == new_sx && sy == new_sy && !wlr_box_empty(&c->surface_clip) &&
 			wlr_box_intersection(&safe_mon, &old_mon, &new_mon) &&
 			wlr_box_intersection(&bridge, &c->surface_clip, &safe_mon)) {
 			client_set_surface_clip(c, &bridge);
